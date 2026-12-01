@@ -9,6 +9,7 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="preconnect" href="https://cdn.responsivevoice.org" crossorigin>
 <link rel="preconnect" href="https://translate.google.com" crossorigin>
+<link rel="preconnect" href="https://translate.googleapis.com" crossorigin>
 <link rel="preconnect" href="https://texttospeech.responsivevoice.org" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Be+Vietnam+Pro:ital,wght@0,400;0,500;0,600;0,700;0,800;1,400&display=swap" rel="stylesheet">
 <title>Toán ơi ! - Kết Nối Tri Thức</title>
@@ -3812,7 +3813,7 @@ function loadStore(){
 }
 function saveStore(skipCloud=false){if(currentUser&&currentUser.isTrial){updateWrongBookBadges();return;}try{localStorage.setItem(getUserStoreKey(),JSON.stringify(progress))}catch(e){alert('Trình duyệt không cho phép lưu dữ liệu. Hãy bật quyền lưu trang web hoặc tải dữ liệu sao lưu nếu cần.')}updateWrongBookBadges();if(!skipCloud&&currentUser&&!currentUser.isTrial){syncProgressToCloud().catch(()=>{});}}
 
-// ===== V61: GIỌNG ĐỌC CHUẨN TIẾNG VIỆT & PHẢN HỒI NHANH (CHỈ ÁP DỤNG CHO LỚP 1) =====
+// ===== V62: GIỌNG ĐỌC CHUẨN TIẾNG VIỆT TRÊN GITHUB PAGES (NO-REFERRER AUDIO FRAME + LỚP 1) =====
 const RV_API_KEY='6D6QBj74';
 const RV_VI_VOICE='Vietnamese Female';
 let _rvInitialized=false;
@@ -3825,6 +3826,7 @@ let _edgeVoicesReady=false;
 let _edgeUtterRefs=[];
 let _lastSynthCancelTs=0;
 let _ttsAudio=null;
+let _ttsPrefetchAudio=null;
 
 function initResponsiveVoiceOnce(){
  if(_rvInitialized)return true;
@@ -4094,20 +4096,52 @@ function splitTextForSpeech(text,maxLen=160){
  return chunks.filter(Boolean);
 }
 
+function disposeAudioNode(a){
+ if(!a)return;
+ try{
+  a.onplaying=null;a.onended=null;a.onerror=null;
+  a.pause();
+  a.removeAttribute('src');
+  a.load();
+  if(a.parentNode)a.parentNode.removeChild(a);
+ }catch(e){}
+}
+
+function createNoReferrerAudio(url){
+ try{
+  const fr=document.getElementById('ttsNoRefFrame');
+  if(fr&&fr.contentWindow&&typeof fr.contentWindow.__makeTtsAudio==='function'){
+   return fr.contentWindow.__makeTtsAudio(url);
+  }
+  if(fr&&fr.contentDocument&&fr.contentDocument.body){
+   const a=fr.contentDocument.createElement('audio');
+   a.preload='auto';
+   a.src=url;
+   fr.contentDocument.body.appendChild(a);
+   return a;
+  }
+ }catch(e){}
+ const a=new Audio();
+ a.preload='auto';
+ a.src=url;
+ return a;
+}
+
 function stopQuestionSpeech(){
  _ttsSessionId++;
  if(_ttsTimer){clearTimeout(_ttsTimer);_ttsTimer=null;}
  if(_ttsWatchdog){clearTimeout(_ttsWatchdog);_ttsWatchdog=null;}
  _edgeUtterRefs=[];
- if(_ttsAudio){
-  try{
-   _ttsAudio.onplaying=null;_ttsAudio.onended=null;_ttsAudio.onerror=null;
-   _ttsAudio.pause();
-   _ttsAudio.removeAttribute('src');
-   _ttsAudio.load();
-  }catch(e){}
-  _ttsAudio=null;
- }
+ disposeAudioNode(_ttsAudio);
+ _ttsAudio=null;
+ disposeAudioNode(_ttsPrefetchAudio);
+ _ttsPrefetchAudio=null;
+ try{
+  const fr=document.getElementById('ttsNoRefFrame');
+  if(fr&&fr.contentWindow&&typeof fr.contentWindow.__clearTtsAudio==='function'){
+   fr.contentWindow.__clearTtsAudio();
+  }
+ }catch(e){}
  const rvPlaying=!!(window.responsiveVoice&&typeof window.responsiveVoice.isPlaying==='function'&&window.responsiveVoice.isPlaying());
  if(_rvActive||rvPlaying){
   _rvActive=false;
@@ -4227,11 +4261,13 @@ function speakChunksWithVoice(chunks,voice,rate,btnEl,sessionId,onFailure,startT
  else playNext();
 }
 
-// Đọc trực tiếp MP3 chuẩn giọng Google Tiếng Việt / Tiếng Anh (nhanh ~0.2-0.4s, chạy mượt trên Chrome Windows, Safari, cả file://)
+// Đọc trực tiếp MP3 chuẩn giọng Google Tiếng Việt / Tiếng Anh qua iframe no-referrer
+// (Loại bỏ header Referer trên GitHub Pages để Google TTS trả về 200 OK trên Chrome, Safari, Firefox)
 function buildGoogleTtsUrl(text,tl='vi',mirror=0){
  const q=encodeURIComponent(text);
  if(mirror===1)return `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`;
- return `https://translate.google.com/translate_tts?ie=UTF-8&tl=${tl}&client=tw-ob&q=${q}`;
+ if(mirror===2)return `https://translate.google.com/translate_tts?ie=UTF-8&tl=${tl}&client=dict-chrome-ex&q=${q}`;
+ return `https://translate.google.com/translate_tts?ie=UTF-8&tl=${tl}&client=tw-ob&total=1&idx=0&q=${q}`;
 }
 
 function speakViaGoogleTtsAudio(chunks,tl,playbackRate,btnEl,sessionId,onFailure){
@@ -4244,20 +4280,22 @@ function speakViaGoogleTtsAudio(chunks,tl,playbackRate,btnEl,sessionId,onFailure
  let mirror=0;
  let prefetched=null;
 
- const makeAudio=(text,m)=>{
-  const a=new Audio();
-  try{a.referrerPolicy='no-referrer';}catch(e){}
-  a.preload='auto';
-  a.src=buildGoogleTtsUrl(text,tl,m);
-  return a;
- };
+ const makeAudio=(text,m)=>createNoReferrerAudio(buildGoogleTtsUrl(text,tl,m));
 
  const playIdx=()=>{
   if(sessionId!==_ttsSessionId)return;
   if(idx>=chunks.length){stopQuestionSpeech();return;}
   const seg=chunks[idx];
-  const a=(prefetched&&prefetched.idx===idx&&prefetched.mirror===mirror)?prefetched.audio:makeAudio(seg,mirror);
-  prefetched=null;
+  let a=null;
+  if(prefetched&&prefetched.idx===idx&&prefetched.mirror===mirror){
+   a=prefetched.audio;
+   prefetched=null;
+   _ttsPrefetchAudio=null;
+  }else{
+   if(prefetched){disposeAudioNode(prefetched.audio);prefetched=null;_ttsPrefetchAudio=null;}
+   a=makeAudio(seg,mirror);
+  }
+  if(_ttsAudio&&_ttsAudio!==a)disposeAudioNode(_ttsAudio);
   _ttsAudio=a;
   let started=false;
   let settled=false;
@@ -4266,9 +4304,10 @@ function speakViaGoogleTtsAudio(chunks,tl,playbackRate,btnEl,sessionId,onFailure
    if(settled||sessionId!==_ttsSessionId)return;
    settled=true;
    if(_ttsWatchdog){clearTimeout(_ttsWatchdog);_ttsWatchdog=null;}
-   try{a.pause();}catch(e){}
-   if(mirror===0){
-    mirror=1;
+   disposeAudioNode(a);
+   if(_ttsAudio===a)_ttsAudio=null;
+   if(mirror<2){
+    mirror++;
     playIdx();
     return;
    }
@@ -4290,15 +4329,21 @@ function speakViaGoogleTtsAudio(chunks,tl,playbackRate,btnEl,sessionId,onFailure
    _ttsWatchdog=setTimeout(()=>{
     if(!settled&&sessionId===_ttsSessionId){settled=true;idx++;playIdx();}
    },Math.max(9000,seg.length*180+6000));
-   // Nạp trước đoạn tiếp theo để nối câu liền mạch không ngắt quãng
+   // Nạp trước đoạn tiếp theo trong cùng iframe no-referrer để nối câu liền mạch
    if(idx+1<chunks.length){
-    try{prefetched={idx:idx+1,mirror,audio:makeAudio(chunks[idx+1],mirror)};}catch(e){}
+    try{
+     const nextAudio=makeAudio(chunks[idx+1],mirror);
+     prefetched={idx:idx+1,mirror,audio:nextAudio};
+     _ttsPrefetchAudio=nextAudio;
+    }catch(e){}
    }
   };
   a.onended=()=>{
    if(_ttsWatchdog){clearTimeout(_ttsWatchdog);_ttsWatchdog=null;}
    if(settled||sessionId!==_ttsSessionId)return;
    settled=true;
+   disposeAudioNode(a);
+   if(_ttsAudio===a)_ttsAudio=null;
    idx++;
    if(idx<chunks.length)playIdx();
    else stopQuestionSpeech();
@@ -4392,7 +4437,7 @@ function speakWithResponsiveVoice(spokenText,rate,btnEl,sessionId,onFailure,voic
 
 // Hàm chính: Đọc đề Tiếng Việt Lớp 1 (TUYỆT ĐỐI chỉ dùng giọng Tiếng Việt thật, không bao giờ lùi về giọng Anh!)
 // Tầng 1: Giọng Tiếng Việt chuẩn có sẵn trên máy/trình duyệt (iOS Linh / Edge HoaiMy Online / Android Google Tiếng Việt)
-// Tầng 2: Luồng MP3 Google TTS Tiếng Việt trực tiếp (~0.2-0.4s, chạy mượt trên Chrome Windows, Safari, cả khi mở file cục bộ)
+// Tầng 2: Luồng MP3 Google TTS Tiếng Việt qua iframe no-referrer (hoạt động ổn định trên GitHub Pages, Chrome Windows, Safari, Firefox)
 // Tầng 3: ResponsiveVoice (Vietnamese Female, forceFallback=true, chỉ dùng khi không ở demo mode)
 function speakQuestionVi(rawText,btnEl,grade=1){
  if(!shouldShowSpeakForGrade(grade))return;
@@ -4404,7 +4449,7 @@ function speakQuestionVi(rawText,btnEl,grade=1){
 
  const spoken=formatMathTextForSpeech(rawText);
  if(!spoken)return;
- const chunks=splitTextForSpeech(spoken,160);
+ const chunks=splitTextForSpeech(spoken,145);
  if(!chunks.length)return;
 
  const sessionId=_ttsSessionId;
@@ -4416,9 +4461,15 @@ function speakQuestionVi(rawText,btnEl,grade=1){
 
  const notifyNoViVoice=()=>{
   if(sessionId!==_ttsSessionId)return;
+  // Kiểm tra lại một lần cuối xem trình duyệt có vừa tải xong giọng vi-VN thật không
+  const lateVi=findBestVietnameseVoice(loadSpeechVoicesNow());
+  if(lateVi){
+   speakChunksWithVoice(chunks,lateVi,rate,btnEl,sessionId,()=>stopQuestionSpeech(),2500,'vi-VN');
+   return;
+  }
   stopQuestionSpeech();
   if(typeof showToast==='function'){
-   showToast('Thiết bị chưa có giọng Tiếng Việt ngoại tuyến. Vui lòng bật mạng hoặc mở bằng Microsoft Edge để nghe đọc chuẩn Tiếng Việt.','err');
+   showToast('Không thể tải giọng đọc Tiếng Việt trực tuyến. Vui lòng kiểm tra kết nối mạng hoặc mở bằng Microsoft Edge để nghe đọc chuẩn Tiếng Việt.','err');
   }
  };
 
@@ -4441,7 +4492,7 @@ function speakQuestionVi(rawText,btnEl,grade=1){
   return;
  }
 
- // 2. Nếu trình duyệt chưa có giọng Tiếng Việt cục bộ (Chrome Windows, Firefox...) -> phát ngay MP3 Google Tiếng Việt trong cùng cú bấm
+ // 2. Nếu trình duyệt chưa có giọng Tiếng Việt cục bộ (Chrome Windows, Firefox...) -> phát ngay MP3 Google Tiếng Việt qua iframe no-referrer
  if(navigator.onLine!==false){
   runGoogleVi();
   return;
@@ -15010,7 +15061,7 @@ function speakQuestionEn(rawText, btnEl, grade = 1){
 
  const spoken = formatMathTextForSpeechEn(rawText);
  if(!spoken) return;
- const chunks = splitTextForSpeech(spoken, 160);
+ const chunks = splitTextForSpeech(spoken, 145);
  if(!chunks.length) return;
 
  const sessionId = _ttsSessionId;
@@ -15486,6 +15537,7 @@ init();
 mountEnglishToggles();
 })();
 </script>
+<iframe id="ttsNoRefFrame" referrerpolicy="no-referrer" aria-hidden="true" tabindex="-1" style="position:fixed;width:0;height:0;border:0;opacity:0;pointer-events:none;left:-9999px;top:-9999px" srcdoc="<!doctype html><html><head><meta charset='utf-8'><meta name='referrer' content='no-referrer'></head><body><script>window.__makeTtsAudio=function(u){var a=document.createElement('audio');a.preload='auto';a.src=u;document.body.appendChild(a);return a;};window.__clearTtsAudio=function(){var els=document.querySelectorAll('audio');for(var i=0;i<els.length;i++){try{els[i].pause();els[i].removeAttribute('src');els[i].load();}catch(e){}try{els[i].remove();}catch(e){}}};</script></body></html>"></iframe>
 <script src="https://cdn.responsivevoice.org/sdk/latest/responsivevoice.js"></script>
 <script>
 try {
